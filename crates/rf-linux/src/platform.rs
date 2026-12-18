@@ -297,6 +297,8 @@ pub mod apps {
         name: String,
         exec: String,
         icon: String,
+        /// The MIME types its `MimeType=` line lists.
+        mimes: Vec<String>,
     }
 
     /// The entry a `.desktop` file's text holds, when it is one to show: a program with a name and a command, neither hidden
@@ -304,7 +306,7 @@ pub mod apps {
     fn entry_of(id: &str, text: &str) -> Option<Entry> {
         let mut section = false;
         let (mut name, mut exec, mut icon, mut kind) = (String::new(), String::new(), String::new(), String::new());
-        let (mut try_exec, mut hidden, mut no_display) = (None, false, false);
+        let (mut mimes, mut try_exec, mut hidden, mut no_display) = (Vec::new(), None, false, false);
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('[') {
@@ -320,6 +322,7 @@ pub mod apps {
                 "Name" => name = v.to_string(),
                 "Exec" => exec = v.to_string(),
                 "Icon" => icon = v.to_string(),
+                "MimeType" => mimes = v.split(';').map(str::trim).filter(|m| !m.is_empty()).map(str::to_string).collect(),
                 "TryExec" => try_exec = Some(v.to_string()),
                 "Type" => kind = v.to_string(),
                 "NoDisplay" => no_display = v.eq_ignore_ascii_case("true"),
@@ -336,7 +339,7 @@ pub mod apps {
                 return None;
             }
         }
-        Some(Entry { id: id.to_string(), name, exec, icon })
+        Some(Entry { id: id.to_string(), name, exec, icon, mimes })
     }
 
     /// The applications of these data folders, each `.desktop` id once (the first folder keeps one it shares with a later
@@ -417,17 +420,74 @@ pub mod apps {
     /// Starts `argv` and leaves it running on its own: without a terminal, and reaped on a thread of its own so it is no
     /// zombie of this window.
     fn spawn(argv: &[String]) -> anyhow::Result<()> {
-        let mut child = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
+        spawn_in(argv, None)
+    }
+
+    fn spawn_in(argv: &[String], dir: Option<&Path>) -> anyhow::Result<()> {
+        let mut cmd = std::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("{}: {e}", argv[0]))?;
+            .stderr(std::process::Stdio::null());
+        if let Some(d) = dir {
+            cmd.current_dir(d);
+        }
+        let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("{}: {e}", argv[0]))?;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
         Ok(())
+    }
+
+    /// An `Exec=` line with the file arguments filled in: `%f`/`%u` stand for the first file, `%F`/`%U` for all of them.
+    /// The other field codes work as in [`exec_argv`].
+    fn exec_argv_files(exec: &str, icon: &str, name: &str, desktop_file: &str, files: &[String]) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for w in crate::thumbnails::split_args(exec) {
+            let mut word = String::new();
+            let mut chars = w.chars();
+            let mut all_files = false;
+            while let Some(c) = chars.next() {
+                if c != '%' {
+                    word.push(c);
+                    continue;
+                }
+                match chars.next() {
+                    Some('f' | 'u') => {
+                        if let Some(f) = files.first() {
+                            word.push_str(f);
+                        }
+                    }
+                    Some('F' | 'U') if w == "%F" || w == "%U" => all_files = true,
+                    Some('F' | 'U') => {
+                        if let Some(f) = files.first() {
+                            word.push_str(f);
+                        }
+                    }
+                    Some('i') if w == "%i" => {
+                        if !icon.is_empty() {
+                            out.push("--icon".into());
+                            out.push(icon.into());
+                        }
+                    }
+                    Some('c') => word.push_str(name),
+                    Some('k') => word.push_str(desktop_file),
+                    Some('%') => word.push('%'),
+                    Some('d' | 'D' | 'n' | 'N' | 'v' | 'm') => {}
+                    Some(other) => {
+                        word.push('%');
+                        word.push(other);
+                    }
+                    None => word.push('%'),
+                }
+            }
+            if all_files {
+                out.extend(files.iter().cloned());
+            } else if !word.is_empty() {
+                out.push(word);
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     /// Starts one application of the list.
@@ -438,6 +498,41 @@ pub mod apps {
         let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, &file.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("{}: empty Exec=", entry.id))?;
         spawn(&argv)
+    }
+
+    /// The applications whose `MimeType=` line includes `mime`, sorted by name.
+    pub(crate) fn handlers_for_mime(mime: &str) -> Vec<App> {
+        entries_in(&data_dirs())
+            .into_iter()
+            .filter(|e| e.mimes.iter().any(|m| m == mime))
+            .map(|e| App { name: e.name, id: e.id })
+            .collect()
+    }
+
+    /// Starts the application `id` with `files` as its arguments, filling in the fields of its `Exec=` line.
+    pub(crate) fn launch_handler(id: &str, files: &[PathBuf]) -> anyhow::Result<()> {
+        let dirs = data_dirs();
+        let entry = entries_in(&dirs).into_iter().find(|e| e.id == id).ok_or_else(|| anyhow::anyhow!("{id}: no application entry"))?;
+        let file = dirs.iter().map(|d| d.join("applications").join(&entry.id)).find(|p| p.is_file()).unwrap_or_default();
+        let desktop_file = file.to_string_lossy();
+        let paths: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let uris: Vec<String> = files.iter().map(|p| crate::thumbnails::uri_of(p)).collect();
+        // %f and %u take one file: with several, the program is started once for each of them
+        let uses_upper = entry.exec.contains("%F") || entry.exec.contains("%U");
+        let rounds: Vec<(Vec<String>, usize)> = if files.len() > 1 && !uses_upper {
+            (0..files.len()).map(|i| (if entry.exec.contains("%u") { vec![uris[i].clone()] } else { vec![paths[i].clone()] }, i)).collect()
+        } else {
+            vec![(if entry.exec.contains("%u") || entry.exec.contains("%U") { uris.clone() } else { paths.clone() }, 0)]
+        };
+        for (round_files, i) in rounds {
+            // (%U and %u want URIs, %F and %f paths; the round list already chose the right kind)
+            let exec = entry.exec.replace("%U", "%F").replace("%u", "%f");
+            let argv = exec_argv_files(&exec, &entry.icon, &entry.name, &desktop_file, &round_files)
+                .ok_or_else(|| anyhow::anyhow!("{}: empty Exec=", entry.id))?;
+            let dir = files.get(i).and_then(|p| p.parent());
+            spawn_in(&argv, dir)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -502,6 +597,16 @@ pub mod apps {
         /// `Exec=` becomes the program and its arguments; the field codes that stand for a file go (no file is opened), and
         /// the others are filled in.
         #[test]
+        fn a_desktop_entry_keeps_its_mime_types_and_file_codes_expand() {
+            let e = entry_of("view.desktop", "[Desktop Entry]\nType=Application\nName=View\nExec=view %i %c --all %F\nMimeType=image/png;image/jpeg;\n").unwrap();
+            assert_eq!(e.mimes, ["image/png", "image/jpeg"]);
+            let argv = exec_argv_files(&e.exec, "view-icon", &e.name, "/x/view.desktop", &["/a/one.png".into(), "/a/two.png".into()]).unwrap();
+            assert_eq!(argv, ["view", "--icon", "view-icon", "View", "--all", "/a/one.png", "/a/two.png"]);
+            let one = exec_argv_files("view --open %f", "", "View", "/x/view.desktop", &["/a/one.png".into()]).unwrap();
+            assert_eq!(one, ["view", "--open", "/a/one.png"]);
+        }
+
+        #[test]
         fn an_exec_line_becomes_the_program_and_its_arguments() {
             let argv = |exec, icon, name, file| exec_argv(exec, icon, name, file).unwrap();
             assert_eq!(argv("/usr/bin/firefox --new-window %u", "firefox", "Firefox", "/x/f.desktop"), ["/usr/bin/firefox", "--new-window"]);
@@ -548,6 +653,49 @@ pub mod apps {
     }
 }
 
+
+pub mod openwith {
+    use std::path::{Path, PathBuf};
+    use crate::ctxmenu::ShellIcon;
+
+    #[derive(Clone)]
+    pub struct App {
+        pub name: String,
+        /// The `.desktop` entry's file name ("firefox.desktop"), which starts the handler.
+        pub id: String,
+        pub icon_location: String,
+        pub icon_index: i32,
+        pub icon: Option<ShellIcon>,
+    }
+
+    /// The extension the items share, with its dot (".txt"), or `None` when they have none or differ.
+    pub fn ext_for_items(items: &[PathBuf]) -> Option<String> {
+        let ext = |p: &Path| p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase()));
+        let first = ext(items.first()?)?;
+        items.iter().all(|p| ext(p).as_deref() == Some(first.as_str())).then_some(first)
+    }
+
+    fn mime_of_ext(ext: &str) -> Option<&'static str> {
+        let ext = ext.trim_start_matches('.');
+        crate::thumbnails::mime_of(Path::new(&format!("x.{ext}")))
+    }
+
+    /// The installed applications that handle the type `ext` (".txt"), found by their `.desktop` entries' `MimeType=`.
+    pub fn handlers(ext: &str) -> Vec<App> {
+        let Some(mime) = mime_of_ext(ext) else { return Vec::new() };
+        crate::apps::handlers_for_mime(mime)
+            .into_iter()
+            .map(|a| App { name: a.name, id: a.id, icon_location: String::new(), icon_index: 0, icon: None })
+            .collect()
+    }
+
+    pub fn invoke(ext: &str, id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
+        if !handlers(ext).iter().any(|a| a.id == id) {
+            anyhow::bail!("{id} does not handle {ext}");
+        }
+        crate::apps::launch_handler(id, items)
+    }
+}
 
 pub mod clipboard {
     use std::path::PathBuf;
@@ -1508,8 +1656,10 @@ pub mod fileops {
     }
 
     pub fn set_dialog_owner(_hwnd: isize) {}
-    pub fn shell_copy(_sources: &[PathBuf], _dest_dir: &Path, _flags: u32) -> anyhow::Result<()> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn shell_copy(sources: &[PathBuf], dest_dir: &Path, _flags: u32) -> anyhow::Result<()> {
+        let ok = crate::ops::transfer(Transfer::Copy, sources, dest_dir, &quiet())?;
+        anyhow::ensure!(ok, "copy cancelled");
+        Ok(())
     }
     fn quiet() -> Tracker { Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))) }
     pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
@@ -1526,8 +1676,18 @@ pub mod fileops {
     }
     /// (Windows only: there a name such as `nul` is a device's; here it is a file like any other)
     pub fn device_named(_p: &Path) -> bool { false }
-    pub fn rename(_path: &Path, _new_name: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("not implemented on Linux yet")
+    /// Renames an item inside its folder without replacing an item that already has the new name.
+    pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+        if new_name.is_empty() || new_name == "." || new_name == ".." || new_name.contains(['/', '\0']) {
+            anyhow::bail!("invalid name: {new_name:?}");
+        }
+        let parent = path.parent().ok_or_else(|| anyhow::anyhow!("{}: no parent folder", path.display()))?;
+        let to = parent.join(new_name);
+        if to == path {
+            return Ok(true);
+        }
+        rename_no_replace(path, &to)?;
+        Ok(true)
     }
     pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::ffi::CString;
@@ -1580,7 +1740,7 @@ pub mod fileops {
 
     #[cfg(test)]
     mod tests {
-        use super::ByteProgress;
+        use super::{ByteProgress, rename};
 
         /// The interface reads the counters while the copy thread writes them. A `done` read
         /// beside an older, smaller `total` must not read as past the end, or the bar shows the
@@ -1592,6 +1752,26 @@ pub mod fileops {
             assert_eq!(p.get(), (100, 100));
             p.set(40, 100);
             assert_eq!(p.get(), (40, 100));
+        }
+
+        #[test]
+        fn rename_does_not_replace_an_existing_file_and_rejects_bad_names() {
+            let d = std::env::temp_dir().join(format!("rf-linux-rename-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let a = d.join("a.txt");
+            let b = d.join("b.txt");
+            std::fs::write(&a, b"a").unwrap();
+            std::fs::write(&b, b"b").unwrap();
+            assert!(rename(&a, "b.txt").is_err());
+            assert_eq!(std::fs::read(&a).unwrap(), b"a");
+            assert_eq!(std::fs::read(&b).unwrap(), b"b");
+            assert!(rename(&a, "../x").is_err());
+            assert!(rename(&a, "").is_err());
+            assert!(rename(&a, "c.txt").unwrap());
+            assert!(d.join("c.txt").exists());
+            assert!(rename(&d.join("c.txt"), "c.txt").unwrap());
+            let _ = std::fs::remove_dir_all(&d);
         }
     }
 }
@@ -3652,12 +3832,31 @@ pub mod look {
 
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
-        pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
-        pub fn decode_full(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+        pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
+            let (w, h) = image::image_dimensions(path).ok()?;
+            // EXIF orientations 5-8 turn the picture a quarter turn
+            let orientation = {
+                use image::ImageDecoder;
+                image::ImageReader::open(path).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_decoder().ok()).and_then(|mut d| d.orientation().ok()).map(|o| o.to_exif()).unwrap_or(1)
+            };
+            Some(if (5..=8).contains(&orientation) { (h, w) } else { (w, h) })
         }
-        pub fn decode_picture(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+        pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            let img = crate::thumbnails::open_oriented(path)?;
+            let (width, height) = img.dimensions();
+            let fitted = crate::thumbnails::fit(img, max_side);
+            let bgra = crate::thumbnails::to_bgra(&fitted);
+            Ok(Decoded {
+                source: DecodedSource::Image,
+                frames: vec![(bgra, 0)],
+                orientation: 1,
+                exif: Vec::new(),
+                width,
+                height,
+            })
+        }
+        pub fn decode_picture(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            decode_full(path, max_side)
         }
         pub fn decode_raw_detail(
             _path: &Path,
@@ -3667,7 +3866,35 @@ pub mod look {
         ) -> anyhow::Result<Decoded> {
             anyhow::bail!("RAW decode not implemented on Linux yet")
         }
-        pub fn same_raw_aspect(_a: (u32, u32), _b: (u32, u32)) -> bool { true }
+        pub fn same_raw_aspect((w, h): (u32, u32), (nw, nh): (u32, u32)) -> bool {
+            let a = u64::from(nw) * u64::from(h);
+            let b = u64::from(w) * u64::from(nh);
+            a != 0 && b != 0 && a.abs_diff(b) <= a.max(b) / 100
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn a_picture_decodes_and_its_longest_side_fits_the_limit() {
+                let d = std::env::temp_dir().join(format!("rf-linux-decode-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&d);
+                std::fs::create_dir_all(&d).unwrap();
+                let file = d.join("pic.png");
+                // red pixel on the left, blue on the right
+                let img = image::RgbaImage::from_fn(40, 20, |x, _| if x < 20 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) });
+                img.save(&file).unwrap();
+                let decoded = decode_full(&file, 10).unwrap();
+                assert_eq!((decoded.width, decoded.height), (40, 20));
+                let (frame, _) = decoded.frames.first().unwrap();
+                assert_eq!((frame.width, frame.height), (10, 5));
+                // BGRA: the left side is red (B=0, R=255)
+                assert_eq!(&frame.data[..4], &[0, 0, 255, 255]);
+                assert_eq!(dimensions(&file), Some((40, 20)));
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
     }
 
     pub mod pdf {
@@ -3735,8 +3962,8 @@ pub mod openrules {
     pub fn open_in_order(path: &Path, _key: rf_core::sort::SortKey, _ascending: bool) -> anyhow::Result<Opened> {
         open(path)
     }
-    pub fn open_in(_program: &str, _file: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_in not implemented on Linux yet")
+    pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
+        crate::shell::run_program(Path::new(program), &rf_core::openrules::file_argument(file), file.parent())
     }
 }
 
@@ -3799,9 +4026,11 @@ pub mod organize {
 
     pub struct ShellRecycler { pub tracker: Arc<crate::fileops::Tracker> }
     impl Recycler for ShellRecycler {
-        fn can_recycle(&self, _path: &Path) -> bool { false }
-        fn recycle(&self, _paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
-            anyhow::bail!("not implemented on Linux yet")
+        fn can_recycle(&self, path: &Path) -> bool {
+            rf_core::freedesktop_trash::Trash::from_env().is_some() && !crate::recycle::in_bin(path)
+        }
+        fn recycle(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+            crate::recycle::trash_paths(paths)
         }
     }
 
@@ -3943,14 +4172,36 @@ pub mod recycle {
         path.starts_with(t.files_dir()) || path.starts_with(t.info_dir())
     }
 
+    /// Moves `paths` to the home trash, returning each (original, where it now lives in the trash).
+    pub(crate) fn trash_paths(paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+        let trash = Trash::from_env().ok_or_else(|| anyhow::anyhow!("no home folder: the trash cannot be found"))?;
+        trash_paths_in(&trash, paths)
+    }
+
+    fn trash_paths_in(trash: &Trash, paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+        trash.ensure_dirs()?;
+        let mut moved = Vec::new();
+        let mut errors = Vec::new();
+        for (src, r) in trash.trash(paths) {
+            match r {
+                Ok(dest) => moved.push((src, dest)),
+                Err(e) => errors.push(format!("{}: {e}", src.display())),
+            }
+        }
+        anyhow::ensure!(errors.is_empty(), "{} item(s) could not be moved to the trash:\n{}", errors.len(), errors.join("\n"));
+        Ok(moved)
+    }
+
     pub struct ShellBin;
     impl ShellBin {
         pub fn new(_keys: &[String]) -> Self { Self }
     }
     impl crate::organize::Recycler for ShellBin {
-        fn can_recycle(&self, _path: &Path) -> bool { false }
-        fn recycle(&self, _paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
-            anyhow::bail!("trash not implemented on Linux yet")
+        fn can_recycle(&self, path: &Path) -> bool {
+            trash().is_some() && !in_bin(path)
+        }
+        fn recycle(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+            trash_paths(paths)
         }
     }
     impl rf_core::recycle_bin::BinBackend for ShellBin {
@@ -4156,6 +4407,22 @@ pub mod recycle {
             empty_in(Some(&trash)).unwrap();
             assert!(list_in(Some(&trash)).unwrap().is_empty());
             assert!(!bd.exists());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// The organizer's recycler moves the files into the trash and reports where each one went.
+        #[test]
+        fn trash_paths_moves_files_and_reports_their_trash_names() {
+            let d = scratch("recycler");
+            let trash = Trash::new(d.join("Trash"));
+            let f = d.join("old.txt");
+            std::fs::write(&f, b"x").unwrap();
+            let moved = trash_paths_in(&trash, std::slice::from_ref(&f)).unwrap();
+            assert_eq!(moved.len(), 1);
+            assert_eq!(moved[0].0, f);
+            assert!(!f.exists());
+            assert!(moved[0].1.exists());
+            assert!(trash.list().unwrap().iter().any(|i| i.original_path == f));
             let _ = std::fs::remove_dir_all(&d);
         }
 
@@ -4555,14 +4822,92 @@ pub mod shell {
     pub fn wt_arguments_for(_profile: &str) -> String { String::new() }
     pub fn wt_folder_misplaced(_args: &[String]) -> bool { false }
     pub fn is_windows_terminal(_program: &str) -> bool { false }
-    pub fn open(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open not implemented on Linux yet") }
-    pub fn open_with(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open_with not implemented on Linux yet") }
-    pub fn open_with_dialog(_owner: isize, _path: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_with_dialog not implemented on Linux yet")
+    /// Starts a detached child and reaps it on its own thread, so a program that stays open is no zombie of this window.
+    fn spawn_command(mut cmd: std::process::Command) -> anyhow::Result<()> {
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        let mut child = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("{program}: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
+
+    /// Opens a file, folder or address with the desktop's default handler: `xdg-open`, or `gio open` when xdg-open is
+    /// not installed.
+    pub fn open(path: &Path) -> anyhow::Result<()> {
+        let launch = rf_core::addrcmd::launch(path);
+        if !launch.address && std::fs::symlink_metadata(path).is_err() {
+            anyhow::bail!("{}: no such file or folder", path.display());
+        }
+        let target = path.to_string_lossy();
+        if crate::on_path("xdg-open") {
+            let mut cmd = std::process::Command::new("xdg-open");
+            cmd.arg(target.as_ref());
+            return spawn_command(cmd);
+        }
+        if crate::on_path("gio") {
+            let mut cmd = std::process::Command::new("gio");
+            cmd.arg("open").arg(target.as_ref());
+            return spawn_command(cmd);
+        }
+        anyhow::bail!("neither xdg-open nor gio is installed")
+    }
+
+    /// Shows a chooser of the applications that handle the file's type (zenity or kdialog), and opens the file with the one
+    /// picked. Without either chooser tool, opens the file with its default handler.
+    pub fn open_with(path: &Path) -> anyhow::Result<()> {
+        let items = [path.to_path_buf()];
+        let Some(ext) = crate::openwith::ext_for_items(&items) else {
+            return open(path);
+        };
+        let apps = crate::openwith::handlers(&ext);
+        if apps.is_empty() || (!crate::on_path("zenity") && !crate::on_path("kdialog")) {
+            return open(path);
+        }
+        let Some(id) = choose_application(&apps)? else {
+            return Ok(());
+        };
+        crate::openwith::invoke(&ext, &id, &items)
+    }
+
+    /// Asks zenity or kdialog which of `apps` to use. `None` when the user cancelled.
+    fn choose_application(apps: &[crate::openwith::App]) -> anyhow::Result<Option<String>> {
+        let output = if crate::on_path("zenity") {
+            let mut cmd = std::process::Command::new("zenity");
+            cmd.args(["--list", "--title=Open With", "--column=Application", "--hide-column=2", "--print-column=2", "--column=Id"]);
+            for app in apps {
+                cmd.arg(&app.name).arg(&app.id);
+            }
+            cmd.output()?
+        } else {
+            let mut cmd = std::process::Command::new("kdialog");
+            cmd.args(["--title", "Open With", "--menu", "Choose an application:"]);
+            for app in apps {
+                cmd.arg(&app.id).arg(&app.name);
+            }
+            cmd.output()?
+        };
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((!id.is_empty()).then_some(id))
+    }
+    pub fn open_with_dialog(_owner: isize, path: &Path) -> anyhow::Result<()> { open_with(path) }
     pub fn properties(_path: &Path) -> anyhow::Result<()> { Ok(()) }
-    pub fn run_program(_program: &Path, _args: &str, _dir: Option<&Path>) -> anyhow::Result<()> {
-        anyhow::bail!("run_program not implemented on Linux yet")
+    pub fn run_program(program: &Path, args: &str, dir: Option<&Path>) -> anyhow::Result<()> {
+        let words = crate::thumbnails::split_args(args);
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(words);
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
+        spawn_command(cmd)
     }
     /// The terminal programs tried when `$TERMINAL` names none, in the order they are preferred: the desktop's own first,
     /// then the common ones.
@@ -4685,6 +5030,62 @@ pub mod shell {
             let (pwd, args) = text.trim().split_once('|').unwrap();
             assert_eq!(std::fs::canonicalize(pwd).unwrap(), std::fs::canonicalize(&dir).unwrap());
             assert_eq!(args, format!("--working-directory {}", dir.display()));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn open_starts_xdg_open_with_the_file() {
+            let d = scratch("open");
+            let mark = d.join("mark");
+            let script = d.join("xdg-open");
+            std::fs::write(&script, format!("#!/bin/sh\nprintf '%s' \"$1\" > {}\n", mark.display())).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let file = d.join("note.txt");
+            std::fs::write(&file, b"hi").unwrap();
+            let old = std::env::var_os("PATH");
+            let path = format!("{}:{}", d.display(), old.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
+            // SAFETY: the test puts PATH back before it ends
+            unsafe { std::env::set_var("PATH", path) };
+            open(&file).unwrap();
+            let mut got = String::new();
+            for _ in 0..200 {
+                if let Ok(t) = std::fs::read_to_string(&mark) {
+                    got = t;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            unsafe {
+                match old {
+                    Some(v) => std::env::set_var("PATH", v),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+            assert_eq!(got, file.to_string_lossy());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn run_program_passes_its_arguments_and_folder() {
+            let d = scratch("program");
+            let mark = d.join("mark");
+            let script = d.join("probe");
+            std::fs::write(&script, format!("#!/bin/sh\nprintf '%s|%s' \"$PWD\" \"$*\" > {}\n", mark.display())).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let dir = d.join("work");
+            std::fs::create_dir_all(&dir).unwrap();
+            run_program(&script, "one \"two words\"", Some(&dir)).unwrap();
+            let mut text = String::new();
+            for _ in 0..200 {
+                if let Ok(t) = std::fs::read_to_string(&mark) {
+                    text = t;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let (pwd, args) = text.trim().split_once('|').unwrap();
+            assert_eq!(std::fs::canonicalize(pwd).unwrap(), std::fs::canonicalize(&dir).unwrap());
+            assert_eq!(args, "one two words");
             let _ = std::fs::remove_dir_all(&d);
         }
     }
